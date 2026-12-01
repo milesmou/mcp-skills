@@ -25,6 +25,7 @@ import os
 import platform as platform_module
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -38,7 +39,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 SCHEMA_VERSION = 1
-TOOLBOX_VERSION = "0.1.0"
+TOOLBOX_VERSION = "0.2.0"
 USER_AGENT = f"toolbox/{TOOLBOX_VERSION} (shared-tool-cache)"
 CHUNK_SIZE = 256 * 1024
 # Windows：优先把共享目录放在这些盘符根目录（仅当该盘存在且为本地硬盘时采用）。
@@ -156,13 +157,14 @@ def rel_to_home(home: Path, path: Path) -> str:
 def load_index(home: Path) -> dict[str, Any]:
     path = home / "index.json"
     if not path.exists():
-        return {"schema": SCHEMA_VERSION, "tools": {}}
+        return {"schema": SCHEMA_VERSION, "tools": {}, "apps": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ToolboxError(f"无法解析索引 {path}: {exc}") from exc
     data.setdefault("schema", SCHEMA_VERSION)
     data.setdefault("tools", {})
+    data.setdefault("apps", {})
     return data
 
 
@@ -1360,8 +1362,19 @@ def cmd_path(args: argparse.Namespace) -> int:
         exe_hint = select_exe_hint(recipe, platform_key()) if recipe else None
         found = find_in_path(args.name, exe_hint)
         if not found:
-            raise
-        info = {"name": args.name, "version": None, "path": found, "source": "system PATH"}
+            app_key, _app_entry = find_app_record(index, args.name)
+            if app_key is None:
+                raise
+            app_info = resolve_or_locate_app(home, args.name)
+            info = {
+                "name": app_info["name"],
+                "version": None,
+                "path": app_info["path"],
+                "source": f"local app ({app_info['status']})",
+                "kind": "app",
+            }
+        else:
+            info = {"name": args.name, "version": None, "path": found, "source": "system PATH"}
     if args.json:
         print(json.dumps(info, ensure_ascii=False, indent=2))
     else:
@@ -1494,6 +1507,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     problems = []
     total = 0
     indexed_keys = set()
+    app_total = 0
     for name, tool in sorted(index.get("tools", {}).items()):
         for version, entry in sorted(tool.get("versions", {}).items()):
             total += 1
@@ -1506,16 +1520,37 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 actual = sha256_file(exe)
                 if actual != entry["exe_sha256"]:
                     problems.append(f"{name} {version}: 哈希不匹配（可能已损坏或被替换）")
+    for key, entry in sorted(index.get("apps", {}).items()):
+        app_total += 1
+        app_name = entry.get("name") or key
+        app_path = entry.get("path", "")
+        if not is_valid_app_path(app_path):
+            problems.append(
+                f"应用 {app_name}: 缓存路径失效 {app_path}（运行 toolbox app path {app_name} 或 toolbox app verify --fix 重新寻找）"
+            )
     unindexed = [
         f"{r['name']} {r['version']} ({r['platform']})"
         for r in scan_tools(home, skip_names=frozenset(index.get("tools", {})), skip_dirs=indexed_dirs(home, index))
         if (r["name"], r["version"], r["platform"]) not in indexed_keys
     ]
     if args.json:
-        print(json.dumps({"home": str(home), "entries": total, "adopted": adopted, "problems": problems, "unindexed": unindexed}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {
+                    "home": str(home),
+                    "entries": total,
+                    "apps": app_total,
+                    "adopted": adopted,
+                    "problems": problems,
+                    "unindexed": unindexed,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     else:
         print(f"共享目录: {home}")
-        print(f"检查条目: {total}")
+        print(f"检查条目: {total} 个工具, {app_total} 个本机应用")
         if adopted:
             print("本次已自动登记:")
             for item in adopted:
@@ -1615,6 +1650,941 @@ def cmd_where(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 本机应用缓存与定位（不自动下载，仅缓存路径；校验失效时自动在本机寻找）
+# ---------------------------------------------------------------------------
+
+_APP_NOISE_TOKENS = (
+    "uninstall", "unins", "setup", "installer", "update", "updater",
+    "crash", "crashpad", "helper", "reporter", "elevate", "repair",
+    "vcredist", "redist", "daemon", "service", "broker", "notification",
+    "handler", "launcher_helper",
+)
+_APP_SKIP_DIRS = {
+    "windows", "winsxs", "system32", "syswow64", "node_modules", ".git",
+    ".svn", ".hg", "cache", "caches", "temp", "tmp", "logs", "log",
+    "locales", "locale", "lang", "languages", "resources", "assets",
+    "site-packages", "venv", ".venv", "__pycache__", "$recycle.bin",
+    "system volume information", "recovery", "perflogs", "msocache",
+    "programdata", "appdata", "nvidia", "amd", "intel", "drivers",
+    "packages", "sdk", "docs", "doc", "samples", "examples", "tests",
+}
+_WIN_COMMON_APP_SUBDIRS = (
+    "Program Files",
+    "Program Files (x86)",
+    "Applications",
+    "Apps",
+    "Software",
+    "Tools",
+    "Programs",
+)
+
+
+def normalize_app_key(name: str) -> str:
+    key = name.strip().lower()
+    if not key:
+        raise ToolboxError("应用名称不能为空")
+    return key
+
+
+def app_match_token(text: str) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (text or "").lower())
+
+
+def is_valid_app_path(path_value: Any) -> bool:
+    if not path_value:
+        return False
+    try:
+        path = Path(str(path_value)).expanduser()
+    except OSError:
+        return False
+    if not path.exists():
+        return False
+    if sys.platform == "darwin" and path.is_dir() and path.suffix.lower() == ".app":
+        return True
+    if not path.is_file():
+        return False
+    if os.name == "nt":
+        return True
+    return os.access(path, os.X_OK) or path.suffix.lower() in (".appimage", ".sh")
+
+
+def find_app_record(
+    index: dict[str, Any], query: str
+) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+    apps = index.get("apps", {})
+    if not apps or not query:
+        return None, None
+    raw_lower = query.strip().lower()
+    if raw_lower in apps:
+        return raw_lower, apps[raw_lower]
+    query_token = app_match_token(query)
+    for key, entry in apps.items():
+        name = str(entry.get("name") or key)
+        aliases = [str(a) for a in entry.get("aliases", []) if a]
+        if raw_lower == name.lower() or any(raw_lower == a.lower() for a in aliases):
+            return key, entry
+    if query_token:
+        for key, entry in apps.items():
+            candidates = [key, str(entry.get("name") or ""), *(str(a) for a in entry.get("aliases", []))]
+            exe = entry.get("exe")
+            if exe:
+                candidates.append(Path(str(exe)).stem)
+            if any(app_match_token(c) == query_token for c in candidates if c):
+                return key, entry
+    return None, None
+
+
+def _fixed_drives_windows() -> list[str]:
+    if os.name != "nt":
+        return []
+    drives: list[str] = []
+    try:
+        import ctypes
+
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        for idx in range(26):
+            if mask & (1 << idx):
+                letter = chr(ord("A") + idx)
+                if ctypes.windll.kernel32.GetDriveTypeW(f"{letter}:\\") == 3:  # DRIVE_FIXED
+                    drives.append(letter)
+    except Exception:
+        for letter in ("C", "D", "E", "F"):
+            if os.path.exists(f"{letter}:\\"):
+                drives.append(letter)
+    return drives
+
+
+def _build_search_terms(
+    query: str,
+    aliases: Iterable[str] = (),
+    exe_hint: Optional[str] = None,
+    previous_path: Optional[str] = None,
+) -> list[str]:
+    raw: list[str] = [query, *aliases]
+    if exe_hint:
+        raw.append(Path(exe_hint).name)
+        raw.append(Path(exe_hint).stem)
+    if previous_path:
+        raw.append(Path(previous_path).stem)
+    terms: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        cleaned = (item or "").strip()
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low not in seen:
+            seen.add(low)
+            terms.append(cleaned)
+    return terms
+
+
+def _score_app_candidate(
+    candidate: Path,
+    terms: list[str],
+    *,
+    source_bonus: int = 0,
+    display_name: str = "",
+) -> int:
+    stem = candidate.stem.lower()
+    stem_token = app_match_token(stem)
+    name_lower = candidate.name.lower()
+    parent_token = app_match_token(candidate.parent.name)
+    display_token = app_match_token(display_name)
+
+    score = 0
+    for term in terms:
+        t_low = term.lower()
+        t_stem = Path(term).stem.lower()
+        t_tok = app_match_token(t_stem)
+        if name_lower == t_low or stem == t_stem:
+            score = max(score, 100)
+        elif t_tok and stem_token == t_tok:
+            score = max(score, 92)
+        elif t_tok and len(t_tok) >= 3 and stem_token.startswith(t_tok):
+            score = max(score, 72)
+        elif t_tok and len(t_tok) >= 3 and t_tok in stem_token:
+            score = max(score, 55)
+        elif t_tok and len(t_tok) >= 3 and t_tok in parent_token:
+            score = max(score, 35)
+        elif display_token and t_tok and len(t_tok) >= 3 and t_tok in display_token:
+            score = max(score, 40)
+
+    if score == 0:
+        return 0
+
+    for noise in _APP_NOISE_TOKENS:
+        if noise in stem and not any(noise in t.lower() for t in terms):
+            score -= 55
+            break
+
+    if parent_token and stem_token and (stem_token == parent_token or stem_token in parent_token):
+        score += 10
+
+    score += source_bonus
+    score -= min(len(candidate.parts), 12)
+    return score
+
+
+def _parse_windows_icon_or_cmd(value: str) -> Optional[Path]:
+    if not value:
+        return None
+    text = value.strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        if end > 1:
+            text = text[1:end]
+    else:
+        text = re.split(r",\s*-?\d+\s*$", text)[0].strip()
+        if ".exe" in text.lower():
+            idx = text.lower().find(".exe")
+            text = text[: idx + 4].strip()
+    text = os.path.expandvars(text)
+    if not text:
+        return None
+    path = Path(text)
+    return path if path.is_file() else None
+
+
+def _iter_bounded_exes(
+    root: Path,
+    max_depth: int = 3,
+    *,
+    deadline: float = 0.0,
+    dir_budget: Optional[list[int]] = None,
+) -> Iterable[Path]:
+    if not root.is_dir():
+        return
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        if deadline and time.monotonic() > deadline:
+            return
+        if dir_budget is not None:
+            if dir_budget[0] <= 0:
+                return
+            dir_budget[0] -= 1
+        current, depth = stack.pop()
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_file():
+                    if os.name == "nt":
+                        if entry.suffix.lower() in (".exe", ".cmd", ".bat"):
+                            yield entry
+                    elif sys.platform == "darwin":
+                        if os.access(entry, os.X_OK):
+                            yield entry
+                    else:
+                        if os.access(entry, os.X_OK) or entry.suffix.lower() == ".appimage":
+                            yield entry
+                elif entry.is_dir():
+                    if sys.platform == "darwin" and entry.suffix.lower() == ".app":
+                        yield entry
+                        continue
+                    if depth < max_depth and entry.name.lower() not in _APP_SKIP_DIRS and not entry.name.startswith("."):
+                        stack.append((entry, depth + 1))
+            except OSError:
+                continue
+
+
+def _resolve_windows_shortcuts(lnk_paths: list[Path]) -> dict[Path, Path]:
+    if os.name != "nt" or not lnk_paths:
+        return {}
+    script = (
+        "$shell = New-Object -ComObject WScript.Shell; "
+        "$paths = @($input); "
+        "foreach ($p in $paths) { "
+        "  try { "
+        "    $t = $shell.CreateShortcut($p).TargetPath; "
+        "    if ($t) { Write-Output ($p + \"`t\" + $t) } "
+        "  } catch {} "
+        "}"
+    )
+    payload = "\n".join(str(p) for p in lnk_paths[:24])
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            input=payload,
+            text=True,
+            capture_output=True,
+            timeout=8,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    resolved: dict[Path, Path] = {}
+    for line in proc.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        src, dst = line.split("\t", 1)
+        dst_path = Path(dst.strip())
+        if dst_path.is_file():
+            resolved[Path(src.strip())] = dst_path
+    return resolved
+
+
+def search_local_app(
+    query: str,
+    *,
+    aliases: Iterable[str] = (),
+    exe_hint: Optional[str] = None,
+    previous_path: Optional[str] = None,
+    max_results: int = 10,
+) -> list[dict[str, Any]]:
+    """在本机寻找应用可执行文件（绝不下载）。返回按置信度排序的候选列表。"""
+    terms = _build_search_terms(query, aliases=aliases, exe_hint=exe_hint, previous_path=previous_path)
+    term_tokens = [app_match_token(t) for t in terms if app_match_token(t)]
+    if not terms:
+        return []
+
+    best_by_path: dict[str, dict[str, Any]] = {}
+
+    def consider(candidate: Path, source: str, source_bonus: int = 0, display_name: str = "") -> None:
+        if not is_valid_app_path(candidate):
+            return
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        score = _score_app_candidate(resolved, terms, source_bonus=source_bonus, display_name=display_name)
+        if score <= 0:
+            return
+        norm_key = str(resolved).lower() if os.name == "nt" else str(resolved)
+        existing = best_by_path.get(norm_key)
+        if existing is None or score > existing["score"]:
+            best_by_path[norm_key] = {
+                "path": str(resolved),
+                "score": score,
+                "source": source,
+                "display_name": display_name or resolved.stem,
+            }
+
+    if previous_path:
+        prev = Path(previous_path)
+        for anchor in (prev.parent, prev.parent.parent):
+            if anchor.is_dir() and anchor != anchor.parent:
+                for exe in _iter_bounded_exes(anchor, max_depth=2):
+                    consider(exe, "nearby", source_bonus=24)
+
+    for term in terms:
+        for cand_name in exe_name_candidates(term, exe_hint):
+            hit = shutil.which(cand_name)
+            if hit:
+                consider(Path(hit), "system PATH", source_bonus=12)
+
+    if os.name == "nt":
+        _search_windows_apps(
+            terms,
+            term_tokens,
+            consider,
+            has_strong_match=lambda: any(item["score"] >= 100 for item in best_by_path.values()),
+        )
+    elif sys.platform == "darwin":
+        _search_macos_apps(terms, term_tokens, consider)
+    else:
+        _search_linux_apps(terms, term_tokens, consider)
+
+    ranked = sorted(
+        best_by_path.values(),
+        key=lambda item: (-item["score"], len(item["path"]), item["path"].lower()),
+    )
+    return ranked[:max_results]
+
+
+def _search_windows_apps(
+    terms: list[str],
+    term_tokens: list[str],
+    consider: Any,
+    *,
+    has_strong_match: Any = None,
+) -> None:
+    try:
+        import winreg
+
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(
+                    hive, r"Software\Microsoft\Windows\CurrentVersion\App Paths"
+                ) as key:
+                    count = winreg.QueryInfoKey(key)[0]
+                    for idx in range(count):
+                        sub_name = winreg.EnumKey(key, idx)
+                        sub_tok = app_match_token(Path(sub_name).stem)
+                        if not any(
+                            t == sub_tok or (len(t) >= 3 and (t in sub_tok or sub_tok in t))
+                            for t in term_tokens
+                        ):
+                            continue
+                        try:
+                            with winreg.OpenKey(key, sub_name) as sub:
+                                val, _ = winreg.QueryValueEx(sub, "")
+                                exe = _parse_windows_icon_or_cmd(str(val))
+                                if exe:
+                                    consider(exe, "registry:app-paths", source_bonus=22, display_name=sub_name)
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+
+        uninstall_roots = (
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        )
+        for hive, subkey_path in uninstall_roots:
+            try:
+                with winreg.OpenKey(hive, subkey_path) as root_key:
+                    count = winreg.QueryInfoKey(root_key)[0]
+                    for idx in range(count):
+                        sub_name = winreg.EnumKey(root_key, idx)
+                        try:
+                            with winreg.OpenKey(root_key, sub_name) as sub:
+                                try:
+                                    display_name = str(winreg.QueryValueEx(sub, "DisplayName")[0])
+                                except OSError:
+                                    display_name = sub_name
+                                disp_tok = app_match_token(display_name)
+                                if not any(
+                                    t == disp_tok or (len(t) >= 3 and t in disp_tok)
+                                    for t in term_tokens
+                                ):
+                                    continue
+                                try:
+                                    icon_val = str(winreg.QueryValueEx(sub, "DisplayIcon")[0])
+                                    icon_exe = _parse_windows_icon_or_cmd(icon_val)
+                                    if icon_exe:
+                                        consider(
+                                            icon_exe,
+                                            "registry:uninstall",
+                                            source_bonus=18,
+                                            display_name=display_name,
+                                        )
+                                except OSError:
+                                    pass
+                                try:
+                                    install_loc = str(winreg.QueryValueEx(sub, "InstallLocation")[0]).strip().strip('"')
+                                    if install_loc and Path(install_loc).is_dir():
+                                        for exe in _iter_bounded_exes(Path(install_loc), max_depth=2):
+                                            consider(
+                                                exe,
+                                                "registry:uninstall",
+                                                source_bonus=15,
+                                                display_name=display_name,
+                                            )
+                                except OSError:
+                                    pass
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+    except ImportError:
+        pass
+
+    shortcut_dirs = [
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("ProgramData", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path.home() / "Desktop",
+        Path(os.environ.get("PUBLIC", "")) / "Desktop",
+    ]
+    matched_lnks: list[Path] = []
+    for sdir in shortcut_dirs:
+        if not sdir.is_dir():
+            continue
+        try:
+            for lnk in sdir.rglob("*.lnk"):
+                stem_tok = app_match_token(lnk.stem)
+                if any(t == stem_tok or (len(t) >= 3 and t in stem_tok) for t in term_tokens):
+                    matched_lnks.append(lnk)
+                    if len(matched_lnks) >= 24:
+                        break
+        except OSError:
+            continue
+    if matched_lnks:
+        for lnk, target in _resolve_windows_shortcuts(matched_lnks).items():
+            consider(target, "shortcut", source_bonus=16, display_name=lnk.stem)
+
+    if has_strong_match and has_strong_match():
+        return
+
+    scan_roots: list[tuple[Path, int]] = []
+    seen_roots: set[str] = set()
+
+    def add_root(path: Path, depth: int) -> None:
+        if not path.is_dir():
+            return
+        try:
+            key = str(path.resolve()).lower()
+        except OSError:
+            key = str(path).lower()
+        if key not in seen_roots:
+            seen_roots.add(key)
+            scan_roots.append((path, depth))
+
+    for env_var in ("ProgramFiles", "ProgramFiles(x86)"):
+        val = os.environ.get(env_var)
+        if val:
+            add_root(Path(val), 3)
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        add_root(Path(local_app) / "Programs", 3)
+    for letter in _fixed_drives_windows():
+        for sub in _WIN_COMMON_APP_SUBDIRS:
+            add_root(Path(f"{letter}:\\{sub}"), 4 if sub in ("Applications", "Apps", "Software") else 3)
+
+    deadline = time.monotonic() + 5.0
+    dir_budget = [3500]
+    for root, max_depth in scan_roots:
+        if time.monotonic() > deadline or dir_budget[0] <= 0:
+            break
+        for exe in _iter_bounded_exes(root, max_depth=max_depth, deadline=deadline, dir_budget=dir_budget):
+            consider(exe, "scan", source_bonus=0)
+
+
+def _search_macos_apps(
+    terms: list[str],
+    term_tokens: list[str],
+    consider: Any,
+) -> None:
+    for root in (Path("/Applications"), Path.home() / "Applications", Path("/System/Applications")):
+        if not root.is_dir():
+            continue
+        for entry in _iter_bounded_exes(root, max_depth=2):
+            consider(entry, "applications", source_bonus=15)
+    if shutil.which("mdfind") and terms:
+        safe_term = terms[0].replace("'", "").replace('"', "")
+        try:
+            proc = subprocess.run(
+                [
+                    "mdfind",
+                    f"kMDItemContentType == 'com.apple.application-bundle' && kMDItemFSName == '*{safe_term}*'cd",
+                ],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            for line in proc.stdout.splitlines()[:20]:
+                path = Path(line.strip())
+                if path.exists():
+                    consider(path, "spotlight", source_bonus=12)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _search_linux_apps(
+    terms: list[str],
+    term_tokens: list[str],
+    consider: Any,
+) -> None:
+    desktop_dirs = (
+        Path("/usr/share/applications"),
+        Path("/usr/local/share/applications"),
+        Path.home() / ".local" / "share" / "applications",
+    )
+    for ddir in desktop_dirs:
+        if not ddir.is_dir():
+            continue
+        try:
+            for desktop in ddir.glob("*.desktop"):
+                try:
+                    text = desktop.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                name_match = re.search(r"^Name=(.+)$", text, re.MULTILINE)
+                exec_match = re.search(r"^Exec=(.+)$", text, re.MULTILINE)
+                display_name = name_match.group(1).strip() if name_match else desktop.stem
+                disp_tok = app_match_token(display_name)
+                stem_tok = app_match_token(desktop.stem)
+                if not any(
+                    t == disp_tok or t == stem_tok or (len(t) >= 3 and (t in disp_tok or t in stem_tok))
+                    for t in term_tokens
+                ):
+                    continue
+                if not exec_match:
+                    continue
+                raw_exec = exec_match.group(1).strip()
+                cmd_token = raw_exec.split()[0].strip('"').strip("'")
+                resolved = Path(cmd_token) if os.path.isabs(cmd_token) else Path(shutil.which(cmd_token) or "")
+                if resolved and resolved.is_file():
+                    consider(resolved, "desktop", source_bonus=16, display_name=display_name)
+        except OSError:
+            continue
+    opt_dir = Path("/opt")
+    if opt_dir.is_dir():
+        for exe in _iter_bounded_exes(opt_dir, max_depth=2):
+            consider(exe, "scan", source_bonus=0)
+
+
+def resolve_or_locate_app(
+    home: Path,
+    query: str,
+    *,
+    exe_hint: Optional[str] = None,
+    allow_search: bool = True,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """先查缓存并校验路径是否有效；有效直接返回，失效或未缓存则在本机寻找并更新缓存。"""
+    ensure_layout(home)
+    index = load_index(home)
+    key, entry = find_app_record(index, query)
+    now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    if entry is not None and not refresh:
+        cached_path = entry.get("path", "")
+        if is_valid_app_path(cached_path):
+            return {
+                "name": entry.get("name") or key,
+                "key": key,
+                "path": cached_path,
+                "status": "cached",
+                "cached": True,
+                "source": entry.get("source", "cache"),
+                "aliases": entry.get("aliases", []),
+            }
+        if not allow_search:
+            raise ToolboxError(
+                f"应用 `{entry.get('name') or query}` 的缓存路径已失效: {cached_path}\n"
+                f"去掉 --no-search 可自动在本机重新寻找，或运行: toolbox app add {entry.get('name') or query} <新路径>"
+            )
+        print(
+            f"应用 `{entry.get('name') or query}` 缓存路径已失效 ({cached_path})，正在本机重新寻找...",
+            file=sys.stderr,
+        )
+
+    if entry is None and not allow_search:
+        raise ToolboxError(
+            f"未缓存应用 `{query}`。去掉 --no-search 可自动在本机寻找，或运行: toolbox app add {query} <路径>"
+        )
+
+    previous_path = entry.get("path") if entry else None
+    aliases = entry.get("aliases", []) if entry else []
+    search_name = entry.get("name") if entry else query
+    effective_exe_hint = exe_hint or (entry.get("exe") if entry else None)
+
+    candidates = search_local_app(
+        search_name,
+        aliases=aliases,
+        exe_hint=effective_exe_hint,
+        previous_path=previous_path,
+        max_results=5,
+    )
+    if not candidates:
+        if previous_path:
+            raise ToolboxError(
+                f"应用 `{search_name}` 原缓存路径已失效 ({previous_path})，且本机未找到新位置。\n"
+                f"toolbox 不会自动下载应用；如已移动到自定义目录，请运行:\n"
+                f"  toolbox app add {search_name} <可执行文件路径>"
+            )
+        raise ToolboxError(
+            f"本机未找到应用 `{query}`。\n"
+            f"toolbox 不会自动下载应用；如果该应用已安装在自定义目录，请手动登记路径:\n"
+            f"  toolbox app add {query} <可执行文件路径>"
+        )
+
+    best = candidates[0]
+    found_path = best["path"]
+    save_key = key or normalize_app_key(query)
+    status = "discovered"
+    if entry is not None:
+        same_path = (
+            previous_path
+            and (
+                previous_path.lower() == found_path.lower()
+                if os.name == "nt"
+                else previous_path == found_path
+            )
+        )
+        status = "cached" if same_path else "relocated"
+
+    with home_lock(home):
+        fresh_index = load_index(home)
+        apps = fresh_index.setdefault("apps", {})
+        existing = apps.get(save_key) or {}
+        apps[save_key] = {
+            "name": existing.get("name") or (entry.get("name") if entry else query),
+            "path": found_path,
+            "aliases": existing.get("aliases") or aliases,
+            "exe": Path(found_path).name,
+            "source": best["source"],
+            "verified_at": now,
+            "updated_at": now,
+        }
+        save_index(home, fresh_index)
+
+    if status == "relocated":
+        print(
+            f"已重新定位 `{apps[save_key]['name']}`: {found_path}（已更新缓存）",
+            file=sys.stderr,
+        )
+    elif status == "discovered":
+        print(
+            f"已在本机找到 `{apps[save_key]['name']}`: {found_path}（已写入缓存）",
+            file=sys.stderr,
+        )
+
+    result: dict[str, Any] = {
+        "name": apps[save_key]["name"],
+        "key": save_key,
+        "path": found_path,
+        "status": status,
+        "cached": True,
+        "source": best["source"],
+        "aliases": apps[save_key]["aliases"],
+    }
+    if status == "relocated" and previous_path:
+        result["previous_path"] = previous_path
+    return result
+
+
+def cmd_app_list(args: argparse.Namespace) -> int:
+    home = toolbox_home(args.home)
+    index = load_index(home)
+    rows: list[dict[str, Any]] = []
+    for key, entry in sorted(index.get("apps", {}).items()):
+        app_path = entry.get("path", "")
+        ok = is_valid_app_path(app_path)
+        rows.append(
+            {
+                "key": key,
+                "name": entry.get("name") or key,
+                "path": app_path,
+                "ok": ok,
+                "status": "ok" if ok else "MISSING",
+                "aliases": entry.get("aliases", []),
+                "source": entry.get("source", ""),
+                "verified_at": entry.get("verified_at", ""),
+            }
+        )
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print(f"尚未缓存任何本机应用（索引: {home / 'index.json'}）")
+        print("试试: toolbox app path <应用名> 或 toolbox app add <应用名> <可执行文件路径>")
+        return 0
+    name_w = max([len(r["name"]) for r in rows] + [4])
+    print(f"本机应用缓存（索引: {home / 'index.json'}）")
+    print(f"{'NAME'.ljust(name_w)}  {'STATUS':<7}  PATH")
+    for row in rows:
+        alias_note = f"  [aliases: {', '.join(row['aliases'])}]" if row["aliases"] else ""
+        print(f"{row['name'].ljust(name_w)}  {row['status']:<7}  {row['path']}{alias_note}")
+    if any(not r["ok"] for r in rows):
+        print("提示: 存在失效缓存，运行 toolbox app path <名称> 或 toolbox app verify --fix 自动重新寻找。")
+    return 0
+
+
+def cmd_app_path(args: argparse.Namespace) -> int:
+    home = toolbox_home(args.home)
+    info = resolve_or_locate_app(
+        home,
+        args.name,
+        exe_hint=args.exe,
+        allow_search=not args.no_search,
+        refresh=args.refresh,
+    )
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(info["path"])
+    return 0
+
+
+def cmd_app_add(args: argparse.Namespace) -> int:
+    home = toolbox_home(args.home)
+    ensure_layout(home)
+    raw_path = Path(args.path).expanduser()
+    if not is_valid_app_path(raw_path):
+        raise ToolboxError(f"应用路径不存在或不可用: {raw_path}")
+    resolved = str(raw_path.resolve())
+    aliases: list[str] = []
+    for item in args.alias or []:
+        for part in item.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in aliases:
+                aliases.append(cleaned)
+    now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with home_lock(home):
+        index = load_index(home)
+        existing_key, existing_entry = find_app_record(index, args.name)
+        key = existing_key or normalize_app_key(args.name)
+        if existing_entry and not args.force:
+            merged_aliases = list(existing_entry.get("aliases", []))
+            for alias in aliases:
+                if alias not in merged_aliases:
+                    merged_aliases.append(alias)
+            aliases = merged_aliases
+        record = {
+            "name": args.name.strip(),
+            "path": resolved,
+            "aliases": aliases,
+            "exe": args.exe or Path(resolved).name,
+            "source": "manual",
+            "verified_at": now,
+            "updated_at": now,
+        }
+        index.setdefault("apps", {})[key] = record
+        save_index(home, index)
+    if args.json:
+        print(json.dumps({"key": key, **record}, ensure_ascii=False, indent=2))
+    else:
+        print(f"已缓存本机应用 `{record['name']}` -> {resolved}")
+    return 0
+
+
+def cmd_app_find(args: argparse.Namespace) -> int:
+    home = toolbox_home(args.home)
+    index = load_index(home)
+    query = (args.query or "").strip()
+    query_low = query.lower()
+    query_tok = app_match_token(query)
+    cached_matches: list[dict[str, Any]] = []
+    for key, entry in sorted(index.get("apps", {}).items()):
+        name = str(entry.get("name") or key)
+        aliases = [str(a) for a in entry.get("aliases", [])]
+        haystack = " ".join([key, name, *aliases, str(entry.get("path", ""))]).lower()
+        if query and query_low not in haystack and (not query_tok or query_tok not in app_match_token(haystack)):
+            continue
+        ok = is_valid_app_path(entry.get("path", ""))
+        cached_matches.append(
+            {
+                "key": key,
+                "name": name,
+                "path": entry.get("path", ""),
+                "ok": ok,
+                "cached": True,
+                "aliases": aliases,
+                "source": entry.get("source", ""),
+            }
+        )
+
+    scanned_matches: list[dict[str, Any]] = []
+    if query and (args.scan or not cached_matches):
+        cached_paths = {
+            m["path"].lower() if os.name == "nt" else m["path"] for m in cached_matches
+        }
+        for cand in search_local_app(query, max_results=8):
+            norm = cand["path"].lower() if os.name == "nt" else cand["path"]
+            if norm in cached_paths:
+                continue
+            scanned_matches.append(
+                {
+                    "name": cand["display_name"],
+                    "path": cand["path"],
+                    "ok": True,
+                    "cached": False,
+                    "source": cand["source"],
+                    "score": cand["score"],
+                }
+            )
+
+    if args.json:
+        print(
+            json.dumps(
+                {"cached": cached_matches, "discovered": scanned_matches},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    if not cached_matches and not scanned_matches:
+        print(f"未找到匹配 `{query}` 的本机应用（toolbox 不会自动下载应用）。")
+        return 0
+    if cached_matches:
+        print("已缓存应用:")
+        for item in cached_matches:
+            mark = "ok" if item["ok"] else "MISSING"
+            print(f"  {item['name']:<18} [{mark:<7}]  {item['path']}")
+    if scanned_matches:
+        print("本机扫描候选（尚未缓存，可用 toolbox app add 或 toolbox app path 缓存）:")
+        for item in scanned_matches:
+            print(f"  {item['name']:<18} [{item['source']}]  {item['path']}")
+    return 0
+
+
+def cmd_app_remove(args: argparse.Namespace) -> int:
+    home = toolbox_home(args.home)
+    with home_lock(home):
+        index = load_index(home)
+        key, entry = find_app_record(index, args.name)
+        if key is None or entry is None:
+            raise ToolboxError(f"未缓存应用 `{args.name}`")
+        removed = index["apps"].pop(key)
+        save_index(home, index)
+    if args.json:
+        print(json.dumps({"removed": key, "name": removed.get("name", key), "path": removed.get("path", "")}, ensure_ascii=False, indent=2))
+    else:
+        print(f"已移除应用缓存 `{removed.get('name', key)}`（不会删除本机应用文件）")
+    return 0
+
+
+def cmd_app_verify(args: argparse.Namespace) -> int:
+    home = toolbox_home(args.home)
+    index = load_index(home)
+    apps = index.get("apps", {})
+    if args.name:
+        key, entry = find_app_record(index, args.name)
+        if key is None or entry is None:
+            raise ToolboxError(f"未缓存应用 `{args.name}`")
+        targets = [(key, entry)]
+    else:
+        targets = sorted(apps.items())
+
+    results: list[dict[str, Any]] = []
+    has_broken = False
+    for key, entry in targets:
+        app_name = entry.get("name") or key
+        app_path = entry.get("path", "")
+        if is_valid_app_path(app_path):
+            results.append({"name": app_name, "key": key, "status": "ok", "path": app_path})
+            continue
+        if args.fix:
+            try:
+                relocated = resolve_or_locate_app(home, app_name, allow_search=True, refresh=False)
+                results.append(
+                    {
+                        "name": app_name,
+                        "key": key,
+                        "status": "relocated",
+                        "path": relocated["path"],
+                        "previous_path": app_path,
+                    }
+                )
+                continue
+            except ToolboxError as exc:
+                has_broken = True
+                results.append(
+                    {
+                        "name": app_name,
+                        "key": key,
+                        "status": "missing",
+                        "path": app_path,
+                        "error": str(exc),
+                    }
+                )
+                continue
+        has_broken = True
+        results.append({"name": app_name, "key": key, "status": "missing", "path": app_path})
+
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        if not results:
+            print("尚未缓存任何本机应用。")
+            return 0
+        for item in results:
+            if item["status"] == "ok":
+                print(f"[ok]        {item['name']}: {item['path']}")
+            elif item["status"] == "relocated":
+                print(f"[relocated] {item['name']}: {item['previous_path']} -> {item['path']}")
+            else:
+                print(f"[MISSING]   {item['name']}: {item['path']}")
+    return 1 if has_broken else 0
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1629,6 +2599,8 @@ def build_parser() -> argparse.ArgumentParser:
   toolbox ensure ripgrep
   toolbox ensure fd@10.5.1
   toolbox path ripgrep
+  toolbox app path CocosDashboard
+  toolbox app add photoshop "C:\\Program Files\\Adobe\\Adobe Photoshop\\Photoshop.exe" --alias ps
   toolbox get github:jqlang/jq --asset jq-windows-amd64.exe --name jq
   toolbox get https://example.com/tool.zip --name mytool --exe mytool.exe
 """,
@@ -1695,6 +2667,51 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("where", aliases=["home"], help="显示共享目录位置")
     p.set_defaults(func=cmd_where)
+
+    app_parser = sub.add_parser(
+        "app",
+        aliases=["apps"],
+        help="管理本机应用位置缓存（不自动下载；校验失效时自动重新寻找）",
+    )
+    app_sub = app_parser.add_subparsers(dest="app_command", required=True)
+
+    ap = app_sub.add_parser("list", aliases=["ls"], help="列出已缓存的本机应用及校验状态")
+    ap.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出")
+    ap.set_defaults(func=cmd_app_list)
+
+    ap = app_sub.add_parser("path", aliases=["which", "resolve"], help="校验并返回本机应用路径；失效或未缓存时自动寻找")
+    ap.add_argument("name", help="应用名称或别名")
+    ap.add_argument("--exe", help="可选的可执行文件名提示（如 Photoshop.exe）")
+    ap.add_argument("--no-search", action="store_true", help="仅校验缓存，不触发本机扫描寻找")
+    ap.add_argument("--refresh", action="store_true", help="忽略当前缓存，强制重新在本机寻找并更新缓存")
+    ap.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出")
+    ap.set_defaults(func=cmd_app_path)
+
+    ap = app_sub.add_parser("add", aliases=["register", "set"], help="手动记录本机应用路径到缓存")
+    ap.add_argument("name", help="应用名称")
+    ap.add_argument("path", help="本机应用可执行文件（或 macOS .app）路径")
+    ap.add_argument("--alias", action="append", default=[], help="别名，可重复传入或用逗号分隔")
+    ap.add_argument("--exe", help="可选的可执行文件名提示")
+    ap.add_argument("--force", action="store_true", help="覆盖已有别名等缓存字段")
+    ap.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出")
+    ap.set_defaults(func=cmd_app_add)
+
+    ap = app_sub.add_parser("find", aliases=["search"], help="查找已缓存或本机存在的候选应用")
+    ap.add_argument("query", nargs="?", default="", help="应用关键字，留空列出全部已缓存应用")
+    ap.add_argument("--scan", action="store_true", help="同时扫描本机寻找候选应用")
+    ap.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出")
+    ap.set_defaults(func=cmd_app_find)
+
+    ap = app_sub.add_parser("remove", aliases=["rm", "forget"], help="仅移除应用缓存记录（不删除本机应用文件）")
+    ap.add_argument("name", help="应用名称或别名")
+    ap.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出")
+    ap.set_defaults(func=cmd_app_remove)
+
+    ap = app_sub.add_parser("verify", aliases=["check"], help="校验缓存的应用路径是否有效")
+    ap.add_argument("name", nargs="?", help="可选：只校验指定应用；留空校验全部")
+    ap.add_argument("--fix", action="store_true", help="路径失效时自动在本机重新寻找并更新缓存")
+    ap.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出")
+    ap.set_defaults(func=cmd_app_verify)
 
     return parser
 

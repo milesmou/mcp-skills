@@ -69,7 +69,63 @@ toolbox get <URL | github:owner/repo[@tag]>
 toolbox path <名称> [--version <版本>] [--json]
 ```
 
-打印可执行文件的绝对路径。先查 `index.json`，找不到时自动扫描工具箱下的工具目录（**扫描到的未登记工具会先立即收编进索引**），再看目录根部直接投放的 `<名称>[.exe]`；**toolbox 中都没有时会回退到系统 PATH 查找（含 recipe 的 exe 别名），命中则返回该路径并在 JSON 中标注 `"source": "system PATH"`**；toolbox 与 PATH 都没有时以退出码 2 结束。JSON 输出中的 `indexed` 表示是否来自索引。本命令只返回路径，不负责执行。
+打印可执行文件的绝对路径。先查 `index.json`，找不到时自动扫描工具箱下的工具目录（**扫描到的未登记工具会先立即收编进索引**），再看目录根部直接投放的 `<名称>[.exe]`；**toolbox 中都没有时会回退到系统 PATH 查找（含 recipe 的 exe 别名），命中则返回该路径并在 JSON 中标注 `"source": "system PATH"`**；若仍未命中且 `index.json` 的 `apps` 中已缓存同名本机应用，会进一步回退校验/重寻该本机应用；均未命中时以退出码 2 结束。JSON 输出中的 `indexed` 表示是否来自索引。本命令只返回路径，不负责执行。
+
+### app / apps（本机应用位置缓存，不自动下载）
+
+用于管理本机已安装的桌面/GUI 应用路径缓存（记录在 `index.json` 的 `apps` 字段，存绝对路径）。**绝不自动下载应用**，只在本地校验与寻找。
+
+#### app path / which / resolve
+
+```text
+toolbox app path <名称> [--exe <文件名>] [--no-search] [--refresh] [--json]
+```
+
+- 先在 `index.json` 的 `apps` 中按名称或别名查找缓存；
+- 若命中缓存且路径依然有效（文件或 macOS `.app` 存在且可用），**直接返回**（`status: "cached"`）；
+- 若缓存路径已失效（应用移动/升级）或尚未缓存，自动按顺序在本机寻找：原缓存目录及父级兄弟目录 → 系统 `PATH` → Windows 注册表（`App Paths` / `Uninstall`）→ 开始菜单与桌面快捷方式（`.lnk`）→ 常见本机应用目录（有深度与时间上限；macOS 查 `/Applications` 与 Spotlight，Linux 查 `.desktop` 与 `/opt`）；
+- 找到后自动写回/更新 `index.json` 缓存并返回（`status: "relocated"` 或 `"discovered"`）；本机未找到时以退出码 2 结束，不下载。
+- `--no-search` 仅校验缓存，不触发本机扫描；`--refresh` 忽略当前缓存强制重新寻找并更新。
+
+#### app list / ls
+
+```text
+toolbox app list [--json]
+```
+
+列出所有已缓存的本机应用，并实时校验路径状态（`ok` / `MISSING`）。
+
+#### app add / register / set
+
+```text
+toolbox app add <名称> <路径> [--alias <别名> ...] [--exe <文件名>] [--force] [--json]
+```
+
+手动登记本机应用的可执行文件路径（登记前会校验路径存在且可用）。`--alias` 可重复传入或用逗号分隔；默认合并已有别名，`--force` 覆盖。
+
+#### app find / search
+
+```text
+toolbox app find [关键字] [--scan] [--json]
+```
+
+搜索已缓存的本机应用；加 `--scan` 或缓存未命中时同时扫描本机返回候选路径（不自动写入缓存，也不下载）。
+
+#### app verify / check
+
+```text
+toolbox app verify [名称] [--fix] [--json]
+```
+
+校验指定或全部已缓存应用的路径是否有效；存在失效路径时返回退出码 1。加 `--fix` 会对失效项自动触发本机重新寻找并更新缓存。
+
+#### app remove / rm / forget
+
+```text
+toolbox app remove <名称> [--json]
+```
+
+仅从 `index.json` 删除该应用的缓存记录，**绝不删除本机应用文件**。
 
 ### remove / rm / uninstall
 
@@ -106,7 +162,7 @@ toolbox repair [--update-hash] [--json]
 toolbox doctor [--json]
 ```
 
-校验索引中每个条目的可执行文件是否存在、`exe_sha256` 是否匹配；同时扫描各工具目录，**扫描到的未登记工具会先立即收编进索引**（`source: (discovered)`），无法识别可执行文件的目录（如多候选、SDK 目录）保持不动。索引问题导致退出码为 1。
+校验索引中每个工具条目的可执行文件是否存在、`exe_sha256` 是否匹配，以及**所有已缓存本机应用的路径是否依然有效**；同时扫描各工具目录，**扫描到的未登记工具会先立即收编进索引**（`source: (discovered)`），无法识别可执行文件的目录（如多候选、SDK 目录）保持不动。发现问题导致退出码为 1。
 
 ### where / home
 

@@ -1,21 +1,25 @@
 ---
 name: toolbox
-description: 命令行工具（CLI）的统一入口。凡是查找、确认是否已安装、下载、安装、升级、运行或定位任何外部命令行工具，都必须先使用本技能。覆盖 rg/ripgrep、fd、jq、yq、bat、fzf、hyperfine、shellcheck、protoc、gitleaks、apktool、jadx、adb、ffmpeg、curl 等，以及用户说「命令找不到 / command not found / 不是内部或外部命令 / 缺个工具 / 帮我装一下 / 本机有没有 / 用某个命令 / 构建需要某工具 / install or download a CLI / run a tool / which or where」的场景。规则：先查工程根目录 .env.local，没有或不可用再 toolbox list/find/path，仍缺失再 ensure/get，外部找到后写回 .env.local；不要先扫 PATH、项目目录或往临时目录下载。哪个工程用到本技能，就在该工程根目录 AGENTS.md 自动补上这条规范。
+description: 命令行工具（CLI）与本机应用定位的统一入口。凡是查找、确认是否已安装、下载、安装、升级、运行或定位任何外部命令行工具，或定位本机桌面应用（如 Photoshop、Spine、CocosDashboard、Chrome、Blender 等），都必须先使用本技能。CLI 工具规则：先查工程根目录 .env.local，没有或不可用再 toolbox list/find/path，仍缺失再 ensure/get，外部找到后写回 .env.local；不要先扫 PATH、项目目录或往临时目录下载。本机应用规则：绝不自动下载，只通过 toolbox app path 校验缓存路径，有效直接返回，失效或未缓存则自动在本机寻找并更新缓存。哪个工程用到本技能，就在该工程根目录 AGENTS.md 自动补上工具查找规范。
 ---
 
 # Toolbox — 工程工具共享目录
 
 把所有独立命令行工具集中到**同一个共享目录**：用时先查找，缺失再下载。多个工程复用同一份可执行文件，不再各自往临时目录或 `node_modules` 里放一份。
+同时统一缓存**本机应用**（桌面软件/GUI 程序）的安装位置：**不自动下载**，只记录路径；每次询问先校验缓存路径是否有效，有效直接返回，失效或未缓存则自动在本机寻找并更新缓存。
 
 ## 触发条件（命中任一，必须先加载并查询工具箱）
 
 - 用户提到**任何外部命令行工具/命令名**，或问它有没有装、版本多少、在哪、怎么用。
+- 需要查找、启动或确认**本机已安装应用**的位置（如 `CocosDashboard`、`Photoshop`、`Spine`、`Blender`、`Chrome` 等）。
 - 出现 `command not found`、`不是内部或外部命令`、`找不到命令`、`PATH` 里没有等报错或说法。
 - 需要下载、安装、升级、卸载工具，或往项目里引入新的 CLI。
 - 构建、打包、测试、反编译等流程需要 `apktool`、`jadx`、`rg`、`jq`、`protoc` 这类工具。
 - 你准备直接在 PATH、项目目录、临时目录里找工具或下载工具。
 
 固定执行顺序：先补工程根目录 `AGENTS.md` → 读该工程 `.env.local` → `list` → `find` → `path`（已有，缺失时自动回退系统 PATH）→ `ensure` / `get`（toolbox 与系统 PATH 都没有时才装）→ 把找到的路径写回 `.env.local`。**不要凭印象跳过工具箱检查；系统 PATH 中已有的工具不会再重复装入 toolbox，除非显式指定版本或加 `--force`。**
+
+本机应用执行顺序：直接调用 `toolbox app path <应用名>`（或 `toolbox --json app path <应用名>`）→ 先校验 `index.json` 中的缓存路径 → 路径有效直接返回；路径失效或尚未缓存时自动在本机寻找并写回缓存；若本机未找到则提示用户或由 `toolbox app add <应用名> <路径>` 手动登记，**绝不自动下载应用**。
 
 不适用：只是修改业务代码、完全不涉及外部命令时，不必加载。
 
@@ -130,6 +134,21 @@ python -X utf8 <TB> path ripgrep                 # 返回可执行文件绝对�
 
 `.bat` / `.cmd` 在 PowerShell 里同样用 `&` 调用；不生成 `bin`，也不提供执行封装。
 
+### 3.5 本机应用位置缓存与定位（不自动下载）
+
+桌面软件 / GUI 应用不会放进共享目录，也不会自动下载；`toolbox` 只在 `index.json` 的 `apps` 字段中缓存其绝对路径：
+
+```text
+python -X utf8 <TB> app path CocosDashboard      # 先校验缓存；有效直接返回，失效或未缓存则自动在本机寻找并更新缓存
+python -X utf8 <TB> app list                     # 列出所有已缓存的本机应用及校验状态（ok / MISSING）
+python -X utf8 <TB> app add photoshop "C:\Program Files\Adobe\Adobe Photoshop\Photoshop.exe" --alias ps
+python -X utf8 <TB> app find spine --scan        # 搜索已缓存及本机候选应用
+python -X utf8 <TB> app verify --fix             # 批量校验所有缓存应用，失效的自动重新寻找
+python -X utf8 <TB> app remove photoshop         # 仅移除缓存记录，绝不删除本机应用文件
+```
+
+查找顺序（仅当缓存缺失或路径失效时触发）：原缓存路径附近/兄弟版本目录 → 系统 `PATH` → Windows 注册表（`App Paths` / `Uninstall`）→ 开始菜单与桌面快捷方式（`.lnk`）→ 常见应用安装目录（有深度与时间上限，避免全盘慢扫）；macOS 支持 `/Applications` 与 Spotlight，Linux 支持 `.desktop` 与 `/opt`。
+
 ### 4. 项目清单同步（推荐）
 
 在项目根放一个 `.toolbox`（纯文本，一行一个工具，`#` 注释）或 `.toolbox.json`，然后：
@@ -166,6 +185,12 @@ protoc@36.2
 | `sync [--file <清单>]` | 按项目清单安装所有缺失工具 |
 | `get <url\|github:owner/repo[@tag]>` | 安装列表之外的任意工具 |
 | `path <名称>` | 打印可执行文件绝对路径（唯一使用入口） |
+| `app path <名称>` | 校验并返回本机应用路径；失效或未缓存时自动寻找并更新缓存（不下载） |
+| `app list` | 列出已缓存的本机应用及校验状态 |
+| `app add <名称> <路径>` | 手动缓存本机应用路径（支持 `--alias`） |
+| `app find [关键字] [--scan]` | 查找已缓存或本机存在的候选应用 |
+| `app verify [名称] [--fix]` | 校验缓存应用路径；`--fix` 自动重新寻找失效项 |
+| `app remove <名称>` | 仅删除应用缓存记录（不删除本机文件） |
 | `remove <名称> [--version] [--all]` | 移除工具 |
 | `repair` | 整目录搬迁后校验索引，并收编目录中的工具 |
 | `gc [--prune-other-platforms]` | 清空下载临时区、清理旧平台版本；不删除顶层工具目录 |
