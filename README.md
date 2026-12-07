@@ -4,7 +4,7 @@
 
 ## agent-install-root
 
-[agent-install-root](.agent/skills/agent-install-root/SKILL.md) 统一项目内 Skill 和 MCP 的安装位置，并说明 Codex、Claude Code、Antigravity 和 DeepSeek Harness 的发现与注册方式。本项目通过 [AGENTS.md](AGENTS.md) 引入该约定。
+[agent-install-root](.agent/skills/agent-install-root/SKILL.md) 默认把 Skill 和 MCP 原件安装在用户级 `~/.agent/`。明确要求项目级时使用项目根目录的 `.agent/`。该技能说明 Codex、Claude Code、Antigravity 和 DeepSeek Harness 的发现与注册方式。本项目通过 [AGENTS.md](AGENTS.md) 引入该约定。
 
 ## agent-handoff
 
