@@ -84,7 +84,8 @@ toolbox app path <名称> [--exe <文件名>] [--no-search] [--refresh] [--json]
 - 先在 `index.json` 的 `apps` 中按名称或别名查找缓存；
 - 若命中缓存且路径依然有效（文件或 macOS `.app` 存在且可用），**直接返回**（`status: "cached"`）；
 - 若缓存路径已失效（应用移动/升级）或尚未缓存，自动按顺序在本机寻找：原缓存目录及父级兄弟目录 → 系统 `PATH` → Windows 注册表（`App Paths` / `Uninstall`）→ 开始菜单与桌面快捷方式（`.lnk`）→ 常见本机应用目录（有深度与时间上限；macOS 查 `/Applications` 与 Spotlight，Linux 查 `.desktop` 与 `/opt`）；
-- 找到后自动写回/更新 `index.json` 缓存并返回（`status: "relocated"` 或 `"discovered"`）；本机未找到时以退出码 2 结束，不下载。
+- 搜索前从 `index.json` 清除失效记录。找到后写入新路径并返回（`status: "relocated"` 或 `"discovered"`）；本机未找到时以退出码 2 结束，不下载。
+- Windows 应用路径必须指向 `.exe`、`.com`、`.bat` 或 `.cmd` 文件，注册表提供的 `.ico` 图标不会进入缓存。
 - `--no-search` 仅校验缓存，不触发本机扫描；`--refresh` 忽略当前缓存强制重新寻找并更新。
 
 #### app list / ls
@@ -93,7 +94,7 @@ toolbox app path <名称> [--exe <文件名>] [--no-search] [--refresh] [--json]
 toolbox app list [--json]
 ```
 
-列出所有已缓存的本机应用，并实时校验路径状态（`ok` / `MISSING`）。
+清除失效的应用缓存后，列出路径仍有效的本机应用。
 
 #### app add / register / set
 
@@ -117,7 +118,7 @@ toolbox app find [关键字] [--scan] [--json]
 toolbox app verify [名称] [--fix] [--json]
 ```
 
-校验指定或全部已缓存应用的路径是否有效；存在失效路径时返回退出码 1。加 `--fix` 会对失效项自动触发本机重新寻找并更新缓存。
+校验指定或全部已缓存应用的路径，发现失效记录时清除缓存。加 `--fix` 会重新寻找并在找到时写入新路径。发现失效路径且未修复时返回退出码 1。
 
 #### app remove / rm / forget
 
@@ -142,7 +143,7 @@ toolbox gc [--prune-other-platforms]
 ```
 
 - 清空安装临时区 `downloads/` 中残留的文件（正常安装后已自动删除，这里兜底中断残留），以及系统临时区过期的 `toolbox-*` 目录；
-- 先扫描各工具目录，把未登记但在磁盘上存在的工具收编进索引（避免误删），再删除索引中已丢失文件的条目；
+- 清除失效的工具和应用缓存记录，再扫描各工具目录，收编可识别的未登记工具；
 - 不会自动删除任何顶层工具目录（手工放入的 SDK/工具原样保留）；
 - 旧版本遗留的 `bin/` 目录若只含启动器文件会被删除；
 - 报告释放空间；

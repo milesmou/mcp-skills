@@ -457,14 +457,12 @@ def detect_store_exe(root: Path, name: str) -> Optional[Path]:
         if suffix in _TEXT_EXTS:
             return False
         if os.name == "nt":
-            return suffix in (".exe", ".bat", ".cmd")  # 手工工具常见 .bat 启动器
+            return is_executable_file(path)
         if suffix in _NON_EXE_EXTS:
             return False
-        return path.suffix == "" or os.access(path, os.X_OK)
+        return is_executable_file(path)
 
     candidates = [p for p in files if plausible(p)]
-    if not candidates:
-        candidates = [p for p in files if p.suffix.lower() not in _TEXT_EXTS]
     if not candidates:
         return None
 
@@ -609,7 +607,7 @@ def find_tool(
     entry = find_entry(index, name, version)
     if entry:
         exe = home / entry["exe"]
-        if exe.exists():
+        if is_executable_file(exe):
             return {
                 "name": name,
                 "version": entry_version(index, name, entry),
@@ -639,7 +637,7 @@ def find_tool(
         home / f"{name}.exe",
         home / name,
     ):
-        if candidate.is_file():
+        if is_executable_file(candidate):
             return {
                 "name": name,
                 "version": "local",
@@ -693,7 +691,27 @@ def adopt_scanned(home: Path, index: dict[str, Any]) -> list[str]:
     return adopted
 
 
-def adopt_pending(home: Path) -> tuple[dict[str, Any], list[str]]:
+def prune_tool_cache(home: Path, index: dict[str, Any]) -> list[str]:
+    removed = []
+    for name, tool in list(index["tools"].items()):
+        versions = tool.get("versions", {})
+        for version, entry in list(versions.items()):
+            executable = entry.get("exe")
+            family = str(entry.get("platform", "")).partition("-")[0]
+            if executable and is_executable_file(home / executable, family):
+                continue
+            del versions[version]
+            removed.append(f"{name} {version}: 已清除失效的工具缓存（{executable or '无路径'}）")
+        if versions and tool.get("latest") not in versions:
+            tool["latest"] = choose_latest(versions)
+        elif not versions:
+            del index["tools"][name]
+    return removed
+
+
+def adopt_pending(
+    home: Path, removed_tools: Optional[list[str]] = None
+) -> tuple[dict[str, Any], list[str]]:
     """加载索引，并把目录中发现但未登记的工具“立即收编”进索引。
 
     有变更才写回 index.json，返回 (最新索引, 本次收编的工具列表)。
@@ -702,9 +720,12 @@ def adopt_pending(home: Path) -> tuple[dict[str, Any], list[str]]:
     """
     with home_lock(home):
         index = load_index(home)
+        removed = prune_tool_cache(home, index)
         adopted = adopt_scanned(home, index)
-        if adopted:
+        if adopted or removed:
             save_index(home, index)
+    if removed_tools is not None:
+        removed_tools.extend(removed)
     return index, adopted
 
 
@@ -876,7 +897,7 @@ def install_artifact(
     assets: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     existing = find_entry(index, name, version)
-    if existing and not force and (home / existing["exe"]).exists():
+    if existing and not force and is_executable_file(home / existing["exe"]):
         print(f"{name} {version} ({plat}) 已存在: {home / existing['exe']}")
         return existing
 
@@ -1420,6 +1441,8 @@ def cmd_gc(args: argparse.Namespace) -> int:
     with home_lock(home):
         index = load_index(home)
         freed = 0
+        prune_tool_cache(home, index)
+        prune_app_cache(index)
         adopted = adopt_scanned(home, index)
 
         # 0) 可选：删除非当前平台的版本（换电脑/换架构后清理旧平台二进制）
@@ -1473,18 +1496,6 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 pass
         freed += cleanup_stale_temp()
 
-        # 2) 移除索引中记录已丢失的条目
-        for name in list(index["tools"]):
-            versions = index["tools"][name].get("versions", {})
-            for version in list(versions):
-                exe = home / versions[version].get("exe", "")
-                if not exe.exists():
-                    versions.pop(version)
-            if not versions:
-                index["tools"].pop(name)
-            else:
-                index["tools"][name]["latest"] = choose_latest(versions)
-
         # 3) 不再需要 bin 启动器；旧版本残留的 bin 目录若只含启动器文件则整体删除
         bin_dir = home / "bin"
         if bin_dir.exists():
@@ -1503,8 +1514,8 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     home = toolbox_home(args.home)
-    index, adopted = adopt_pending(home)
     problems = []
+    index, adopted = adopt_pending(home, problems)
     total = 0
     indexed_keys = set()
     app_total = 0
@@ -1520,14 +1531,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 actual = sha256_file(exe)
                 if actual != entry["exe_sha256"]:
                     problems.append(f"{name} {version}: 哈希不匹配（可能已损坏或被替换）")
-    for key, entry in sorted(index.get("apps", {}).items()):
-        app_total += 1
-        app_name = entry.get("name") or key
-        app_path = entry.get("path", "")
-        if not is_valid_app_path(app_path):
-            problems.append(
-                f"应用 {app_name}: 缓存路径失效 {app_path}（运行 toolbox app path {app_name} 或 toolbox app verify --fix 重新寻找）"
-            )
+    apps, removed_apps = read_verified_apps(home)
+    app_total = len(apps) + len(removed_apps)
+    for key, entry in removed_apps.items():
+        problems.append(f"应用 {entry.get('name') or key}: 已清除失效的应用缓存（{entry.get('path', '')}）")
     unindexed = [
         f"{r['name']} {r['version']} ({r['platform']})"
         for r in scan_tools(home, skip_names=frozenset(index.get("tools", {})), skip_dirs=indexed_dirs(home, index))
@@ -1573,9 +1580,10 @@ def cmd_repair(args: argparse.Namespace) -> int:
     home = toolbox_home(args.home)
     with home_lock(home):
         index = load_index(home)
+        missing = prune_tool_cache(home, index)
+        prune_app_cache(index)
         adopted = adopt_scanned(home, index)
         verified = 0
-        missing: list[str] = []
         mismatched = 0
         for name, tool in sorted(index.get("tools", {}).items()):
             versions = tool.get("versions", {})
@@ -1690,22 +1698,48 @@ def app_match_token(text: str) -> str:
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (text or "").lower())
 
 
+def is_executable_file(path: Path, family: str = "") -> bool:
+    if not path.is_file():
+        return False
+    if family == "win32" or (family not in ("linux", "darwin") and os.name == "nt"):
+        return path.suffix.lower() in (".exe", ".com", ".bat", ".cmd")
+    if os.name == "nt":
+        return True
+    return os.access(path, os.X_OK)
+
+
 def is_valid_app_path(path_value: Any) -> bool:
     if not path_value:
         return False
     try:
         path = Path(str(path_value)).expanduser()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return False
-    if not path.exists():
+    if not path.is_absolute():
         return False
     if sys.platform == "darwin" and path.is_dir() and path.suffix.lower() == ".app":
         return True
-    if not path.is_file():
-        return False
-    if os.name == "nt":
-        return True
-    return os.access(path, os.X_OK) or path.suffix.lower() in (".appimage", ".sh")
+    return is_executable_file(path)
+
+
+def prune_app_cache(index: dict[str, Any], key: Optional[str] = None) -> dict[str, Any]:
+    apps = index["apps"]
+    removed = {}
+    for name, entry in list(apps.items()):
+        if (key is None or key == name) and not is_valid_app_path(entry.get("path")):
+            removed[name] = apps.pop(name)
+    return removed
+
+
+def read_verified_apps(home: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not (home / "index.json").is_file():
+        return {}, {}
+    with home_lock(home):
+        index = load_index(home)
+        removed = prune_app_cache(index)
+        if removed:
+            save_index(home, index)
+    return index["apps"], removed
 
 
 def find_app_record(
@@ -1843,7 +1877,7 @@ def _parse_windows_icon_or_cmd(value: str) -> Optional[Path]:
     if not text:
         return None
     path = Path(text)
-    return path if path.is_file() else None
+    return path if is_valid_app_path(path) else None
 
 
 def _iter_bounded_exes(
@@ -1944,12 +1978,12 @@ def search_local_app(
     best_by_path: dict[str, dict[str, Any]] = {}
 
     def consider(candidate: Path, source: str, source_bonus: int = 0, display_name: str = "") -> None:
-        if not is_valid_app_path(candidate):
-            return
         try:
             resolved = candidate.resolve()
         except OSError:
-            resolved = candidate
+            resolved = candidate.absolute()
+        if not is_valid_app_path(resolved):
+            return
         score = _score_app_candidate(resolved, terms, source_bonus=source_bonus, display_name=display_name)
         if score <= 0:
             return
@@ -2232,9 +2266,17 @@ def resolve_or_locate_app(
     key, entry = find_app_record(index, query)
     now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
-    if entry is not None and not refresh:
+    if entry is not None and not is_valid_app_path(entry.get("path")):
+        with home_lock(home):
+            fresh_index = load_index(home)
+            key, entry = find_app_record(fresh_index, query)
+            if key is not None and prune_app_cache(fresh_index, key):
+                save_index(home, fresh_index)
+
+    if entry is not None:
         cached_path = entry.get("path", "")
-        if is_valid_app_path(cached_path):
+        cache_valid = is_valid_app_path(cached_path)
+        if cache_valid and not refresh:
             return {
                 "name": entry.get("name") or key,
                 "key": key,
@@ -2244,15 +2286,16 @@ def resolve_or_locate_app(
                 "source": entry.get("source", "cache"),
                 "aliases": entry.get("aliases", []),
             }
-        if not allow_search:
+        if not cache_valid and not allow_search:
             raise ToolboxError(
                 f"应用 `{entry.get('name') or query}` 的缓存路径已失效: {cached_path}\n"
                 f"去掉 --no-search 可自动在本机重新寻找，或运行: toolbox app add {entry.get('name') or query} <新路径>"
             )
-        print(
-            f"应用 `{entry.get('name') or query}` 缓存路径已失效 ({cached_path})，正在本机重新寻找...",
-            file=sys.stderr,
-        )
+        if not cache_valid:
+            print(
+                f"应用 `{entry.get('name') or query}` 缓存路径已失效 ({cached_path})，正在本机重新寻找...",
+                file=sys.stderr,
+            )
 
     if entry is None and not allow_search:
         raise ToolboxError(
@@ -2341,9 +2384,9 @@ def resolve_or_locate_app(
 
 def cmd_app_list(args: argparse.Namespace) -> int:
     home = toolbox_home(args.home)
-    index = load_index(home)
+    apps, _removed = read_verified_apps(home)
     rows: list[dict[str, Any]] = []
-    for key, entry in sorted(index.get("apps", {}).items()):
+    for key, entry in sorted(apps.items()):
         app_path = entry.get("path", "")
         ok = is_valid_app_path(app_path)
         rows.append(
@@ -2395,10 +2438,10 @@ def cmd_app_path(args: argparse.Namespace) -> int:
 def cmd_app_add(args: argparse.Namespace) -> int:
     home = toolbox_home(args.home)
     ensure_layout(home)
-    raw_path = Path(args.path).expanduser()
+    raw_path = Path(args.path).expanduser().resolve()
     if not is_valid_app_path(raw_path):
         raise ToolboxError(f"应用路径不存在或不可用: {raw_path}")
-    resolved = str(raw_path.resolve())
+    resolved = str(raw_path)
     aliases: list[str] = []
     for item in args.alias or []:
         for part in item.split(","):
@@ -2436,12 +2479,12 @@ def cmd_app_add(args: argparse.Namespace) -> int:
 
 def cmd_app_find(args: argparse.Namespace) -> int:
     home = toolbox_home(args.home)
-    index = load_index(home)
+    apps, _removed = read_verified_apps(home)
     query = (args.query or "").strip()
     query_low = query.lower()
     query_tok = app_match_token(query)
     cached_matches: list[dict[str, Any]] = []
-    for key, entry in sorted(index.get("apps", {}).items()):
+    for key, entry in sorted(apps.items()):
         name = str(entry.get("name") or key)
         aliases = [str(a) for a in entry.get("aliases", [])]
         haystack = " ".join([key, name, *aliases, str(entry.get("path", ""))]).lower()
@@ -2565,6 +2608,10 @@ def cmd_app_verify(args: argparse.Namespace) -> int:
                     }
                 )
                 continue
+        with home_lock(home):
+            fresh_index = load_index(home)
+            if prune_app_cache(fresh_index, key):
+                save_index(home, fresh_index)
         has_broken = True
         results.append({"name": app_name, "key": key, "status": "missing", "path": app_path})
 
