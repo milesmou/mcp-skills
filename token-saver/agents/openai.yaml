@@ -1,0 +1,4 @@
+interface:
+  display_name: "按难度委派任务"
+  short_description: "主模型负责规划、调度和验收，按子任务难度选择不同模型执行"
+  default_prompt: "使用 $token-saver 规划并拆分任务，按难度委派不同模型执行，最后验收并汇总。"
