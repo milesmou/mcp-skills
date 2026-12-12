@@ -12,7 +12,7 @@
 
 ## token-saver
 
-[token-saver](token-saver/SKILL.md) 让主模型规划和拆分任务，按难度委派不同模型执行，最后验收并汇总结果。可以这样调用「使用 `$token-saver` 批量替换模板中的旧字段，并排查部分页面偶发的渲染故障。」
+[token-saver](token-saver/SKILL.md) 让主模型规划和拆分任务，按难度委派不同模型执行，最后验收并汇总结果。进度和结果中会为使用其他模型的任务标注模型名，例如 `[gpt-6-luna] 批量替换模板中的旧字段`。
 
 ## toolbox-skill
 
