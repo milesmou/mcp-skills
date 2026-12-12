@@ -1,6 +1,6 @@
 interface:
   display_name: "按任务节省 Token"
-  short_description: "默认由高能力模型规划、低价模型执行，主模型负责验收"
-  default_prompt: "使用 $token-saver 让高能力模型制定方案，低价模型执行，主模型验收。"
+  short_description: "主模型规划验收，按难度和交互成本决定是否委派给低价模型"
+  default_prompt: "使用 $token-saver，由主模型规划和验收，按难度和交互成本决定自己执行或委派给一种低价模型。"
 policy:
   allow_implicit_invocation: true
